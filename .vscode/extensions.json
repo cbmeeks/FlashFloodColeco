@@ -1,0 +1,4 @@
+{
+	"recommendations": ["mborik.z80-macroasm"],
+	"unwantedRecommendations": ["paulhocker.kick-assembler-vscode-ext"]
+}

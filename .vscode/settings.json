@@ -1,0 +1,19 @@
+{
+	// Workspace-only: overrides the global "*.asm": "kickassembler" mapping for this folder.
+	"files.associations": {
+		"*.asm": "z80-macroasm",
+		"*.inc": "z80-macroasm",
+		"*.z80": "z80-macroasm"
+	},
+	"files.exclude": {
+		"build": false
+	},
+	"z80-macroasm.format.enabled": false,
+	"editor.formatOnSave": false,
+	"editor.detectIndentation": false,
+	"editor.insertSpaces": false,
+	"editor.tabSize": 8,
+	"[m68k]": {
+		"editor.rulers": []
+	}
+}
