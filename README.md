@@ -11,11 +11,18 @@ Open **this folder** (`coleco/`) in VSCode. Each game is a subfolder.
 | **Ctrl+Shift+B** | `Coleco: Build & Run`: builds the project of the **file you have open**, then launches it in Gearcoleco |
 | Tasks: Run Task → `Coleco: Build` | assemble only |
 | Tasks: Run Task → `Coleco: Run in MAME` | assemble + launch in MAME |
+| Tasks: Run Task → `Coleco: Dist` | build, then copy the ROM to the project's `dist/` folder for release |
 | Tasks: Run Task → `Coleco: Clean` | delete that project's `build/` |
 
-Assembler errors go to the Problems panel and stop the launch. To build from a terminal, go into a project folder and run `make`, `make run`, `make mame` or `make clean`.
+Assembler errors go to the Problems panel and stop the launch. To build from a terminal, go into a project folder and run `make`, `make run`, `make mame`, `make dist` or `make clean`.
 
 Gearcoleco's default keys for controller 1: **arrow keys** = joystick, **A** = left fire button, **S** = right fire button (change them in its Input menu).
+
+## Download and play
+
+Ready-to-play ROMs are in each game's `dist/` folder, e.g. [`flash-flood/dist/flash_flood.col`](flash-flood/dist/flash_flood.col). Load the `.col` file as a cartridge in any ColecoVision emulator (Gearcoleco, MAME's `coleco` driver, BlueMSX, ColEm...); a ColecoVision BIOS is needed, as for any cartridge. Controls: joystick left/right runs, fire jumps (and starts the game).
+
+`build/` is not committed; `dist/` is. After a change you want to release, run `Coleco: Dist` (or `make dist`) and commit the new ROM.
 
 ## Layout
 

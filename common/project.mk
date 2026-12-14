@@ -26,7 +26,7 @@ GEN   ?=
 # Any change in src/, assets/ or common/ triggers a rebuild (subfolders included).
 SOURCES = $(shell find src assets $(COMMON) -type f 2>/dev/null)
 
-.PHONY: all run mame clean
+.PHONY: all run mame clean dist
 
 all: $(ROM)
 
@@ -39,6 +39,14 @@ $(ROM): $(SOURCES) $$(GEN) | $(BUILD)
 
 $(BUILD) $(BUILD)/gen:
 	mkdir -p $@
+
+# Release copy of the ROM for others to download and play: dist/<NAME>.col.
+# Unlike build/, dist/ is committed to git; run "make dist" when releasing.
+DIST = dist
+dist: $(ROM)
+	@mkdir -p $(DIST)
+	cp $(ROM) $(DIST)/$(NAME).col
+	@ls -l $(DIST)/$(NAME).col
 
 # Launch through the user's systemd session, so the emulator is not tied to the
 # VSCode task terminal (which closes, and would kill it, when make returns).

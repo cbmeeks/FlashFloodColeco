@@ -32,6 +32,21 @@
 			}
 		},
 		{
+			"label": "Coleco: Dist",
+			"type": "shell",
+			"command": "${workspaceFolder}/tools/build.sh \"${file}\" dist",
+			"group": "build",
+			"presentation": { "reveal": "always", "focus": false, "revealProblems": "onProblem", "clear": true },
+			"problemMatcher": {
+				"owner": "sjasmplus",
+				"fileLocation": "autoDetect",
+				"pattern": {
+					"regexp": "^(.+?)\\((\\d+)\\):\\s+(error|warning)[^:]*:\\s+(.*)$",
+					"file": 1, "line": 2, "severity": 3, "message": 4
+				}
+			}
+		},
+		{
 			"label": "Coleco: Run in MAME",
 			"type": "shell",
 			"command": "${workspaceFolder}/tools/build.sh \"${file}\" mame",
