@@ -21,7 +21,7 @@ vdp_status      equ RAM_START+1 ; last VDP status read in the NMI
 fred_x          equ RAM_START+2 ; left edge of Fred, FRED_MIN_X..FRED_MAX_X
 fred_dir        equ RAM_START+3 ; 0 = running right, 1 = running left
 anim_timer      equ RAM_START+4 ; counts down video frames to the next animation frame
-anim_frame      equ RAM_START+5 ; 0 or 1
+anim_frame      equ RAM_START+5 ; 0/1 = running (Fred-1/Fred-1a), FRED_STAND = standing
 rng_seed        equ RAM_START+6 ; 2 bytes, xorshift state (never 0)
 game_mode       equ RAM_START+8 ; MODE_TITLE, MODE_PLAY or MODE_OVER
 joy_now         equ RAM_START+9 ; controller 1 this frame (1 = pressed; JOY_* bits)
@@ -51,12 +51,19 @@ music1          equ water+17            ; music channel 1 state: ptr(2), frames 
                                         ;   base att, fade shift
 music2          equ water+23            ; music channel 2 state (same layout)
 level_ptr       equ water+29            ; 2 bytes: this level's row of level_table
+missed          equ water+31            ; 1 once a drop reached the floor this level
+wait_timer      equ water+32            ; MODE_LEVEL_DONE: frames until the next level
+bonus_on        equ water+33            ; 1 while "BONUS 1000" is on screen
+scroll_line     equ water+34            ; title credits: line shown (0..SCROLL_LINES-1)
+scroll_phase    equ water+35            ;   0 = rising + holding, 1 = sinking
+scroll_t        equ water+36            ;   frames into the phase
+scroll_buf      equ RAM_START+$100      ; SCROLL_COLS x 16 bytes: the credits' patterns
 
 MODE_TITLE      equ 0
 MODE_PLAY       equ 1
 MODE_OVER       equ 2           ; basement flooded: "GAME OVER", fire -> title
 MODE_LEVEL_END  equ 3           ; all drops done: Fred walks to the center
-MODE_LEVEL_DONE equ 4           ; level cleared and emptied: fire -> next level
+MODE_LEVEL_DONE equ 4           ; level cleared: ~2 s pause (+ BONUS if all caught), next level
 MODE_CELEBRATE  equ 5           ; Fred at the center, jumping until the jingle ends
 
 ;--- Fred ---------------------------------------------------------------------
@@ -65,7 +72,7 @@ FRED_MAX_X      equ 240 - FRED_WIDTH	; FRED_WIDTH (24) comes from build/gen/fred
 FRED_FEET_Y     equ 119         ; screen line of Fred's bottom (feet) row
 FRED_SPEED      equ 3           ; pixels per video frame
 FRED_ANIM_RATE  equ 8           ; video frames per animation frame
-FRED_STAND      equ 1           ; animation frame shown while standing (Fred-2.png)
+FRED_STAND      equ 2           ; animation frame shown while standing (Fred-2.png)
 FRED_CENTER_X   equ 128 - FRED_WIDTH / 2    ; Fred centered on the screen
 FRED_JUMP_FRAME equ 0           ; animation frame shown in the air (Fred-1.png)
 
@@ -133,6 +140,23 @@ OVER_ROW        equ 7           ; "GAME OVER" in the middle of the sky
 OVER_COL        equ 11
 OVER_TILE       equ 233         ; tiles 233-239 of third 0: G A M E O V R
 OVER_COLOR      equ COL_WHITE << 4 | COL_BLACK
+BONUS_TILE      equ 226         ; tiles 226-232 of third 0: B O N U S 1 0 (from font.asm)
+BONUS_POINTS    equ $1000       ; every drop of the level caught (BCD)
+BONUS_COLOR1    equ COL_MED_RED << 4 | COL_BLACK   ; "BONUS 1000" flashes between these
+BONUS_COLOR2    equ COL_LT_RED << 4 | COL_BLACK
+LEVEL_PAUSE     equ 120         ; frames between the celebration and the next level
+
+;--- Title credits in the basement: rows 16-17, columns 3-28 ----------------------
+; Each column has its own 2 tiles (row 16: SCROLL_TILE+2c, row 17: +2c+1), so its
+; 16 pattern lines are contiguous and the whole area is one block of VRAM.
+SCROLL_ROW      equ 16
+SCROLL_COL      equ 3
+SCROLL_COLS     equ 26
+SCROLL_TILE     equ 160         ; tiles 160-211 of third 2
+SCROLL_LINES    equ 3           ; lines of text, shown one after another
+SCROLL_REST     equ 4           ; a risen letter's top line in the 16-line area
+SCROLL_HOLD     equ 2*SCROLL_COLS + 2*(16-SCROLL_REST) + 120  ; rise, then ~2 s
+SCROLL_SINK     equ 2*SCROLL_COLS + 2*(16-SCROLL_REST) + 20   ; sink, short gap
 
         assert TITLE_TILES0 <= DROP_TILE && TITLE_TILES1 <= DROP_TILE
         assert TITLE_TILES2 <= FONT_TILE && DIGIT_TILE + 10 == 256
@@ -140,6 +164,11 @@ OVER_COLOR      equ COL_WHITE << 4 | COL_BLACK
         assert TITLE_TILES2 <= GAUGE_TILE && GAUGE_TILE + 3 == BASE2_TILE && BASE2_TILE + 3 == FONT_TILE
         assert TITLE_TILES1 <= BASE1_TILE && BASE1_TILE < DROP_TILE
         assert TITLE_TILES0 <= OVER_TILE && OVER_TILE + 7 <= DROP_TILE
+        assert TITLE_TILES0 <= BONUS_TILE && BONUS_TILE + 7 == OVER_TILE
+        assert TITLE_TILES2 <= SCROLL_TILE && SCROLL_TILE + 2*SCROLL_COLS <= SCORE_TILE
+        assert SCROLL_ROW*8 >= FLOOD_TOP && SCROLL_ROW*8 + 16 <= FLOOD_BOTTOM
+        assert scroll_buf > level_ptr + 7 && scroll_buf + SCROLL_COLS*16 < BIOS_STACK - 64
+        assert SCROLL_HOLD < 256 && FRED_FRAMES == 6
         assert (DROP_COLS-1)*8 + DROP_RIGHT <= DROP_MAX_X && DROP_COLS*8 + DROP_RIGHT > DROP_MAX_X
         assert FLOOD_TOP == 15*8 + 4 && FLOOD_BOTTOM == 18*8 + 4  ; basement_meter's layout
         assert DROP_END_Y <= 15*8 - DROP_HEIGHT + 1 ; drops stay in thirds 0 and 1
@@ -243,7 +272,24 @@ restart:                        ; back from GAME OVER: keeps the scores
         ld a, OVER_COLOR
         call vdp_fill
 
+        ; "BONUS 1000" letters into third 0 (colored when shown)
+        ld hl, PAT_TABLE + BONUS_TILE*8
+        call vdp_set_write
+        ld de, bonus_chars
+        ld c, 7
+.bonus: ld a, (de)
+        call glyph_addr
+        ld b, 8
+.bline: ld a, (hl)
+        out (VDP_DATA), a
+        inc hl
+        djnz .bline
+        inc de
+        dec c
+        jr nz, .bonus
+
         call init_meters
+        call init_scroller
 
         ; score digits into third 2, black on gray (like the panel's own)
         ld hl, panel_font_pat + 3*8
@@ -292,6 +338,9 @@ restart:                        ; back from GAME OVER: keeps the scores
 main_loop:
         call wait_vblank
         call draw_fred          ; VDP writes first, while still in vblank
+        ld a, (game_mode)
+        or a
+        call z, scroll_blit     ; title: this frame's credits (fast block copy)
         call update_sound
         call update_music
         call read_joy
@@ -314,6 +363,7 @@ main_loop:
         jr main_loop
 .title: call update_drops
         call update_fred
+        call update_scroller    ; the credits for the next frame
         jr main_loop
 
 .play:  call update_drops
@@ -333,9 +383,7 @@ main_loop:
         jr main_loop
 .party: call celebrate          ; ...and jumps until the jingle is over
         jr main_loop
-.done:  call fire_pressed       ; level cleared: fire starts the next one
-        jr z, main_loop
-        call next_level
+.done:  call level_pause        ; level cleared: a pause, then the next one
         jr main_loop
 
 .dry:   ld a, (drops_left)      ; all drops fallen and gone: level over
@@ -371,6 +419,16 @@ start_game:
         ld bc, LOGO_ROWS*32
         ld a, TITLE_BLANK0
         call vdp_fill
+        ; credits area -> the basement's own tiles again
+        ld hl, NAME_TABLE + SCROLL_ROW*32
+        ld bc, 32
+        ld a, BASE2_TILE
+        call vdp_fill
+        ld hl, NAME_TABLE + (SCROLL_ROW+1)*32
+        ld bc, 32
+        ld a, BASE2_TILE+1
+        call vdp_fill
+        assert SCROLL_ROW == 16         ; = BASE2_TILE's row (see init_meters)
         ; Fred: center of the floor, standing, facing right
         ld a, FRED_CENTER_X
         ld (fred_x), a
@@ -382,8 +440,8 @@ start_game:
         ld (anim_timer), a
         ret
 
-; Fire after a cleared level: the next level (drops 10% faster each level)
-; (level was already advanced when the last one was cleared)
+; After the pause that follows a cleared level: the next level (drops 10% faster
+; each level). (level was already advanced when the last one was cleared)
 next_level:
         ; fall through
 
@@ -393,6 +451,8 @@ begin_level:
         ld (game_mode), a
         ld a, LEVEL_DROPS
         ld (drops_left), a
+        xor a
+        ld (missed), a          ; no drop on the floor yet
         ld a, (level)           ; this level's settings: level_table row
         or a
         jr z, .max              ; (past 99: BCD wrapped to 00)
@@ -477,7 +537,8 @@ walk_to_center:
         ret
 
 ; Level-complete jingle: Fred jumps straight up and down (no control) until the
-; music ends, then stands facing right and waits for fire.
+; music ends, then stands facing right for LEVEL_PAUSE frames. If no drop reached
+; the floor, "BONUS 1000" flashes meanwhile.
 celebrate:
         ld a, (jump_t)
         or a
@@ -492,7 +553,66 @@ celebrate:
         ld (anim_frame), a
         ld a, MODE_LEVEL_DONE
         ld (game_mode), a
+        ld a, LEVEL_PAUSE
+        ld (wait_timer), a
+        ld a, (missed)
+        xor 1
+        ld (bonus_on), a
+        ret z                   ; a drop was missed: no bonus
+        ld hl, bonus_text
+        jr put_message
+
+; MODE_LEVEL_DONE, every frame: flash the bonus; when the time is up, take the
+; bonus away (and score it), then start the next level.
+level_pause:
+        ld a, (bonus_on)
+        or a
+        jr z, .tick
+        ld a, (wait_timer)
+        and 7
+        jr nz, .tick            ; recolor every 8 frames
+        ld a, (wait_timer)
+        and 8
+        ld a, BONUS_COLOR1
+        jr z, .col
+        ld a, BONUS_COLOR2
+.col:   ld hl, COLOR_TABLE + BONUS_TILE*8
+        ld bc, 7*8
+        call vdp_fill
+.tick:  ld hl, wait_timer
+        dec (hl)
+        ret nz
+        ld a, (bonus_on)
+        or a
+        jp z, next_level
+        xor a
+        ld (bonus_on), a
+        ld hl, title_n0 + OVER_ROW*32 + OVER_COL     ; the title's own sky
+        call put_message
+        ld de, BONUS_POINTS
+        call add_score
+        jp next_level
+
+; Write MESSAGE_LEN name-table bytes from HL at the message spot in the sky
+; (where "GAME OVER" goes too)
+MESSAGE_LEN     equ 10
+put_message:
+        push hl
+        ld hl, NAME_TABLE + OVER_ROW*32 + OVER_COL
+        call vdp_set_write
+        pop hl
+        ld b, MESSAGE_LEN
+.text:  ld a, (hl)
+        out (VDP_DATA), a
+        inc hl
+        djnz .text
         ret
+
+bonus_chars:                    ; BONUS_TILE + 0..6
+        db "BONUS10"
+bonus_text:                     ; B O N U S _ 1 0 0 0
+        db BONUS_TILE+0, BONUS_TILE+1, BONUS_TILE+2, BONUS_TILE+3, BONUS_TILE+4
+        db TITLE_BLANK0, BONUS_TILE+5, BONUS_TILE+6, BONUS_TILE+6, BONUS_TILE+6
 
 ;==============================================================================
 ; Score (6 BCD digits)
@@ -788,7 +908,7 @@ read_joy:
 ; Fred
 ;==============================================================================
 
-; Joystick left/right runs Fred; centered, he stands still (frame 0).
+; Joystick left/right runs Fred; centered, he stands still (FRED_STAND).
 ; Fire jumps, like Mario in Donkey Kong: a fixed arc, and the direction held at
 ; takeoff (or none: straight up) is kept until he lands - no steering in the air.
 update_player:
@@ -912,22 +1032,27 @@ update_fred:
         ld a, FRED_MIN_X
 .store: ld (fred_x), a
 
-; Advance the run animation
+; Advance the run animation: 0 -> 1 -> 0 ... (from standing, 0 first)
 animate_fred:
         ld hl, anim_timer
         dec (hl)
         ret nz
         ld (hl), FRED_ANIM_RATE
         ld a, (anim_frame)
-        xor 1
-        ld (anim_frame), a
+        or a
+        ld a, 0
+        jr nz, .set
+        inc a
+.set:   ld (anim_frame), a
         ret
 
 ; Write Fred's sprites to the sprite attribute table.
-; Frame index = dir*2 + anim_frame: 0,1 = facing right, 2,3 = mirrored (left).
+; Frame index = dir*3 + anim_frame: 0-2 = facing right, 3-5 = mirrored (left).
 draw_fred:
         ld a, (fred_dir)
+        ld b, a
         add a, a
+        add a, b
         ld b, a
         ld a, (anim_frame)
         add a, b
@@ -1100,6 +1225,8 @@ update_drops:
         ld a, (game_mode)
         cp MODE_PLAY
         jr nz, .next
+        ld a, 1
+        ld (missed), a          ; no bonus this level
         ld hl, floor_sfx        ; warning: water in the basement
         ld (sfx_ptr), hl
         ld hl, flood            ; in the game, the water floods the basement
@@ -1821,12 +1948,228 @@ load_screen:
         jr load_screen
 
 ;==============================================================================
+; Title credits: each line rises out of the basement water letter by letter
+; (left to right), ripples on a sine wave for ~2 s, sinks, and the next follows.
+; update_scroller draws the next frame into scroll_buf (RAM); scroll_blit copies
+; it into the pattern table at the start of vblank.
+;==============================================================================
+
+; Credits area: name table cells -> the column tiles, colors, first frame
+init_scroller:
+        ld hl, NAME_TABLE + SCROLL_ROW*32 + SCROLL_COL
+        ld a, SCROLL_TILE
+        call .row
+        ld hl, NAME_TABLE + (SCROLL_ROW+1)*32 + SCROLL_COL
+        ld a, SCROLL_TILE+1
+        call .row
+        ld hl, COLOR_TABLE + $1000 + SCROLL_TILE*8      ; every column: the gradient
+        call vdp_set_write
+        ld c, SCROLL_COLS
+.cols:  ld hl, scroll_colors
+        ld b, 16
+.color: ld a, (hl)
+        out (VDP_DATA), a
+        inc hl
+        djnz .color
+        dec c
+        jr nz, .cols
+        xor a
+        ld (scroll_line), a
+        ld (scroll_phase), a
+        ld (scroll_t), a
+        jr update_scroller.draw         ; so the first blit shows something sane
+.row:   push af
+        call vdp_set_write
+        pop af
+        ld b, SCROLL_COLS
+.cell:  out (VDP_DATA), a
+        add a, 2
+        djnz .cell
+        ret
+
+; Credits pattern lines -> VRAM (in vblank: OTIR is too fast for active display)
+scroll_blit:
+        ld hl, PAT_TABLE + $1000 + SCROLL_TILE*8
+        call vdp_set_write
+        ld hl, scroll_buf
+        ld c, VDP_DATA
+        ld b, 0
+        otir                    ; 256 bytes
+        ld b, SCROLL_COLS*16 - 256
+        otir
+        ret
+        assert SCROLL_COLS*16 > 256 && SCROLL_COLS*16 < 512
+
+update_scroller:
+        ld hl, scroll_t
+        inc (hl)
+        ld a, (scroll_phase)
+        or a
+        ld a, (hl)
+        jr nz, .sinking
+        cp SCROLL_HOLD
+        jr c, .draw
+        ld (hl), 0              ; risen and held: start sinking
+        ld a, 1
+        ld (scroll_phase), a
+        jr .draw
+.sinking:
+        cp SCROLL_SINK
+        jr c, .draw
+        ld (hl), 0              ; gone: the next line rises
+        xor a
+        ld (scroll_phase), a
+        ld a, (scroll_line)
+        inc a
+        cp SCROLL_LINES
+        jr c, .line
+        xor a
+.line:  ld (scroll_line), a
+.draw:  ld a, (scroll_line)     ; IX = this line's text
+        add a, a
+        ld e, a
+        ld d, 0
+        ld hl, scroll_lines
+        add hl, de
+        ld a, (hl)
+        inc hl
+        ld h, (hl)
+        ld l, a
+        push hl
+        pop ix
+        ld de, scroll_buf
+        ld c, 0                 ; C = column x 2
+.col:   push bc
+        ; k = how far this column has moved: (t - 2*column) / 2, 0..16-SCROLL_REST
+        ld a, (scroll_t)
+        sub c
+        jr nc, .u
+        xor a                   ; not started yet
+.u:     srl a
+        cp 16 - SCROLL_REST
+        jr c, .k
+        ld a, 16 - SCROLL_REST
+.k:     ld b, a
+        ld a, (scroll_phase)
+        or a
+        jr nz, .down
+        ld a, 16                ; rising: 16 (under the water) -> SCROLL_REST
+        sub b
+        jr .base
+.down:  ld a, SCROLL_REST       ; sinking: SCROLL_REST -> 16
+        add a, b
+.base:  cp 16
+        jr z, .top              ; under the water: nothing to show
+        ld b, a
+        ld a, (frame_count)     ; + the ripple
+        add a, c
+        and 31
+        ld hl, scroll_sine
+        add a, l
+        ld l, a
+        adc a, h
+        sub l
+        ld h, a
+        ld a, (hl)
+        add a, b
+        cp 16
+        jr c, .top
+        ld a, 16                ; rippled back under the water
+.top:   ld b, a                 ; B = the letter's top line, 1..16
+        ld a, (ix+0)
+        inc ix
+        call glyph_addr
+        ld a, b
+        call scroll_column
+        pop bc
+        inc c
+        inc c
+        ld a, c
+        cp 2*SCROLL_COLS
+        jr nz, .col
+        ret
+
+; One column's 16 lines at DE (DE advances by 16): A blank lines (A = 1..16, never
+; more: that would overrun scroll_buf), then the glyph at HL, cut off at the
+; bottom of the area. Clobbers A, BC, HL.
+scroll_column:
+        ld c, a
+        ld b, a
+        inc b
+        xor a
+        jr .above
+.blank: ld (de), a
+        inc de
+.above: djnz .blank
+        ld a, 16
+        sub c
+        ret z                   ; all blank
+        ld c, a                 ; C = lines left
+        cp 8
+        jr c, .rows
+        ld a, 8
+.rows:  ld b, a
+        ld a, c
+        sub b
+        ld c, a                 ; C = blank lines under the glyph
+.glyph: ld a, (hl)
+        ld (de), a
+        inc hl
+        inc de
+        djnz .glyph
+        ld b, c
+        inc b
+        xor a
+        jr .below
+.blank2:
+        ld (de), a
+        inc de
+.below: djnz .blank2
+        ret
+
+; A = ASCII character ($20-$5F) -> HL = its 8 lines in font. Clobbers A.
+glyph_addr:
+        push de
+        sub FONT_FIRST
+        ld l, a
+        ld h, 0
+        add hl, hl
+        add hl, hl
+        add hl, hl
+        ld de, font
+        add hl, de
+        pop de
+        ret
+
+; Ripple: the letter's top line moves -3..+3 (32 steps per wave)
+scroll_sine:
+        db 0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3, 2, 2, 2, 1, 1
+        db 0, -1, -1, -2, -2, -2, -3, -3, -3, -3, -3, -2, -2, -2, -1, -1
+
+; Per line of the area (top tile, then bottom tile): bright above, deep blue below
+scroll_colors:
+        db $F1, $F1, $F1, $F1, $F1, $F1, $71, $71
+        db $71, $71, $51, $51, $51, $41, $41, $41
+
+scroll_lines:
+        dw scroll_text0, scroll_text1, scroll_text2
+scroll_text0:
+        db " CODED BY CBMEEKS AND AI  "
+scroll_text1:
+        db " ORIGINAL C64 VERSION BY: "
+scroll_text2:
+        db "TONY BRANTNER - AHOY! 1987"
+        assert $ - scroll_text2 == SCROLL_COLS && scroll_text2 - scroll_text1 == SCROLL_COLS
+        assert scroll_text1 - scroll_text0 == SCROLL_COLS
+
+;==============================================================================
 ; Data
 ;==============================================================================
         include "title.asm"     ; build/gen/title.asm (from assets/gfx/title.png)
         include "fred.asm"      ; build/gen/fred.asm  (from assets/gfx/Fred-*.png)
         include "drop.asm"      ; build/gen/drop.asm  (from assets/gfx/drop.png)
         include "digits.asm"    ; src/digits.asm
+        include "font.asm"      ; common/font.asm: credits + "BONUS 1000"
 
 ;==============================================================================
 ; Pad the ROM to a multiple of 8K

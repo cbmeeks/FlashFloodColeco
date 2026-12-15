@@ -8,10 +8,10 @@ GEN += $(BUILD)/gen/title.asm
 $(BUILD)/gen/title.asm: assets/gfx/title.png ../tools/png2tms.py | $(BUILD)/gen
 	$(PNG2TMS) $< $@ title
 
-# Fred: right-facing frames + mirrored left-facing copies -> 16x16 sprites.
+# Fred: run frames Fred-1/Fred-1a, standing Fred-2 (right-facing) + mirrored left-facing copies -> 16x16 sprites.
 # --map picks the TMS color for each source color (C64 brown, orange, light red, dark gray).
 SPRITE2TMS = python3 ../tools/sprite2tms.py
-FRED_FRAMES = assets/gfx/Fred-1.png assets/gfx/Fred-2.png
+FRED_FRAMES = assets/gfx/Fred-1.png assets/gfx/Fred-1a.png assets/gfx/Fred-2.png
 FRED_COLORS = --map 675200=6 --map 99692D=10 --map C18178=9 --map 606060=14
 
 GEN += $(BUILD)/gen/fred.asm
