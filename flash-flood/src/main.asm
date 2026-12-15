@@ -57,6 +57,12 @@ bonus_on        equ water+33            ; 1 while "BONUS 1000" is on screen
 scroll_line     equ water+34            ; title credits: line shown (0..SCROLL_LINES-1)
 scroll_phase    equ water+35            ;   0 = rising + holding, 1 = sinking
 scroll_t        equ water+36            ;   frames into the phase
+bg_ptr          equ water+37            ; background tune: 2 bytes, next melody byte
+bg_bass_ptr     equ water+39            ;   2 bytes, next bass byte
+bg_frames       equ water+41            ;   frames left in this 16th note
+bg_beat         equ water+42            ;   16th note within the beat, 0..3
+scroll_half     equ water+43            ; credits: half drawn last (0 = left, 1 = right)
+scroll_end      equ water+44            ;   column x 2 where that half ends
 scroll_buf      equ RAM_START+$100      ; SCROLL_COLS x 16 bytes: the credits' patterns
 
 MODE_TITLE      equ 0
@@ -152,6 +158,7 @@ LEVEL_PAUSE     equ 120         ; frames between the celebration and the next le
 SCROLL_ROW      equ 16
 SCROLL_COL      equ 3
 SCROLL_COLS     equ 26
+SCROLL_HALF     equ SCROLL_COLS / 2 ; columns drawn per frame (left half, then right)
 SCROLL_TILE     equ 160         ; tiles 160-211 of third 2
 SCROLL_LINES    equ 3           ; lines of text, shown one after another
 SCROLL_REST     equ 4           ; a risen letter's top line in the 16-line area
@@ -167,7 +174,7 @@ SCROLL_SINK     equ 2*SCROLL_COLS + 2*(16-SCROLL_REST) + 20   ; sink, short gap
         assert TITLE_TILES0 <= BONUS_TILE && BONUS_TILE + 7 == OVER_TILE
         assert TITLE_TILES2 <= SCROLL_TILE && SCROLL_TILE + 2*SCROLL_COLS <= SCORE_TILE
         assert SCROLL_ROW*8 >= FLOOD_TOP && SCROLL_ROW*8 + 16 <= FLOOD_BOTTOM
-        assert scroll_buf > level_ptr + 7 && scroll_buf + SCROLL_COLS*16 < BIOS_STACK - 64
+        assert scroll_buf > scroll_end && scroll_buf + SCROLL_COLS*16 < BIOS_STACK - 64
         assert SCROLL_HOLD < 256 && FRED_FRAMES == 6
         assert (DROP_COLS-1)*8 + DROP_RIGHT <= DROP_MAX_X && DROP_COLS*8 + DROP_RIGHT > DROP_MAX_X
         assert FLOOD_TOP == 15*8 + 4 && FLOOD_BOTTOM == 18*8 + 4  ; basement_meter's layout
@@ -290,6 +297,7 @@ restart:                        ; back from GAME OVER: keeps the scores
 
         call init_meters
         call init_scroller
+        call bg_start           ; title tune from the top
 
         ; score digits into third 2, black on gray (like the panel's own)
         ld hl, panel_font_pat + 3*8
@@ -343,6 +351,9 @@ main_loop:
         call z, scroll_blit     ; title: this frame's credits (fast block copy)
         call update_sound
         call update_music
+        ld a, (game_mode)
+        or a                    ; MODE_TITLE
+        call z, update_bg       ; the bumblebee, only on the title screen
         call read_joy
         ld a, (game_mode)
         cp MODE_OVER
@@ -407,6 +418,7 @@ main_loop:
 ; Game start: clear the logo, show the level, a few slow drops, joystick Fred
 ;==============================================================================
 start_game:
+        call stop_music         ; title tune off (channels 1 + 2)
         ld a, 1
         ld (level), a           ; level 01 (BCD)
         ld hl, 0                ; new game: score 0
@@ -1742,25 +1754,7 @@ update_music:
         ld (ix+3), 0
         ld (ix+0), l
         ld (ix+1), h
-        ld a, e
-        and $0F
-        or c                    ; tone, low 4 bits
-        out (PSG_PORT), a
-        ld a, e
-        rrca
-        rrca
-        rrca
-        rrca
-        and $0F
-        ld e, a
-        ld a, d
-        add a, a
-        add a, a
-        add a, a
-        add a, a
-        or e
-        and $3F                 ; tone, high 6 bits
-        out (PSG_PORT), a
+        call psg_tone
 .vol:   ld a, (ix+3)            ; frames played >> shift, + base
         ld b, (ix+5)
         inc b
@@ -1783,6 +1777,151 @@ update_music:
         or $1F                  ; channel off
         out (PSG_PORT), a
         ret
+
+; DE = tone divider -> channel latched by C ($80/$A0/$C0). Clobbers A, E.
+psg_tone:
+        ld a, e
+        and $0F
+        or c                    ; tone, low 4 bits
+        out (PSG_PORT), a
+        ld a, e
+        rrca
+        rrca
+        rrca
+        rrca
+        and $0F
+        ld e, a
+        ld a, d
+        add a, a
+        add a, a
+        add a, a
+        add a, a
+        or e
+        and $3F                 ; tone, high 6 bits
+        out (PSG_PORT), a
+        ret
+
+;------------------------------------------------------------------------------
+; Title tune (MODE_TITLE only): channel 1 melody, channel 2 bass, quiet. A new
+; 16th note every BG_STEP frames; the note gets softer on its last frame so
+; repeated notes stay apart. Loops until fire starts the game (stop_music).
+BG_STEP         equ 4           ; frames per 16th note (4 = ~15 notes a second)
+BG_ATT          equ 10          ; melody attenuation (0 = loudest, 15 = off)
+BG_BASS_ATT     equ 12          ; bass attenuation
+bg_start:
+        ld hl, bg_melody
+        ld (bg_ptr), hl
+        ld hl, bg_bass
+        ld (bg_bass_ptr), hl
+        ld a, 1                 ; first note on the next update
+        ld (bg_frames), a
+        xor a
+        ld (bg_beat), a
+        ret
+
+update_bg:
+        ld hl, bg_frames
+        dec (hl)
+        jr z, .step
+        ld a, (hl)
+        dec a
+        ret nz
+        ld a, $B0 | (BG_ATT + 3)        ; last frame of the note: softer
+        out (PSG_PORT), a
+        ret
+.step:  ld (hl), BG_STEP
+        ld hl, (bg_ptr)
+        ld a, (hl)
+        cp $FF
+        jr nz, .note
+        call bg_start           ; end of the tune: from the top
+        ld a, BG_STEP
+        ld (bg_frames), a
+        ld hl, bg_melody
+        ld a, (hl)
+.note:  inc hl
+        ld (bg_ptr), hl
+        call bg_divider
+        ld c, $A0               ; channel 1
+        call psg_tone
+        ld a, $B0 | BG_ATT
+        out (PSG_PORT), a
+        ld hl, bg_beat
+        ld a, (hl)
+        ld b, a
+        inc a
+        and 3
+        ld (hl), a
+        ld a, b
+        or a
+        jr z, .bass             ; on the beat: a bass note
+        cp 2
+        ret nz
+        ld a, $DF               ; half a beat later: bass off
+        out (PSG_PORT), a
+        ret
+.bass:  ld hl, (bg_bass_ptr)
+        ld a, (hl)
+        inc hl
+        ld (bg_bass_ptr), hl
+        call bg_divider
+        ex de, hl
+        add hl, hl              ; x4: two octaves down
+        add hl, hl
+        ex de, hl
+        ld c, $C0               ; channel 2
+        call psg_tone
+        ld a, $D0 | BG_BASS_ATT
+        out (PSG_PORT), a
+        ret
+
+; A = note index -> DE = its divider from bg_notes. Clobbers HL.
+bg_divider:
+        ld l, a
+        ld h, 0
+        add hl, hl
+        ld de, bg_notes
+        add hl, de
+        ld e, (hl)
+        inc hl
+        ld d, (hl)
+        ret
+
+; Background tune during play: the hectic part of "Flight of the Bumblebee"
+; (Rimsky-Korsakov, 1900). 1 byte per 16th note: an index into bg_notes; $FF = loop.
+; Bass: 1 byte per beat (4 sixteenths), played two octaves below its bg_notes entry.
+bg_notes:       ; tone dividers, F4 .. E6
+        dw 320, 302, 285, 269, 254, 240, 226, 214, 202, 190, 180, 170   ; F4 .. E5
+        dw 160, 151, 143, 135, 127, 120, 113, 107, 101, 95, 90, 85   ; F5 .. E6
+bg_melody:
+        db 23, 22, 21, 20, 21, 20, 19, 18   ; E6 D#6 D6 C#6 D6 C#6 C6 B5
+        db 19, 18, 17, 16, 15, 14, 13, 12   ; C6 B5 A#5 A5 G#5 G5 F#5 F5
+        db 11, 10,  9,  8,  9,  8,  7,  6   ; E5 D#5 D5 C#5 D5 C#5 C5 B4
+        db  7,  6,  5,  4,  3,  2,  1,  0   ; C5 B4 A#4 A4 G#4 G4 F#4 F4
+        db 11, 10,  9,  8,  7, 12, 11, 10   ; E5 D#5 D5 C#5 C5 F5 E5 D#5
+        db 11, 10,  9,  8,  7,  8,  9, 10   ; E5 D#5 D5 C#5 C5 C#5 D5 D#5
+        db 11, 10,  9,  8,  7, 12, 11, 10   ; E5 D#5 D5 C#5 C5 F5 E5 D#5
+        db 11, 10,  9,  8,  7,  8,  9, 10   ; E5 D#5 D5 C#5 C5 C#5 D5 D#5
+        db 11, 10,  9,  8,  9,  8,  7,  6   ; E5 D#5 D5 C#5 D5 C#5 C5 B4
+        db  7,  8,  9, 10, 11, 12, 11, 10   ; C5 C#5 D5 D#5 E5 F5 E5 D#5
+        db 11, 10,  9,  8,  9,  8,  7,  6   ; E5 D#5 D5 C#5 D5 C#5 C5 B4
+        db  7,  8,  9, 10, 11, 12, 11, 10   ; C5 C#5 D5 D#5 E5 F5 E5 D#5
+        db 16, 15, 14, 13, 12, 17, 16, 15   ; A5 G#5 G5 F#5 F5 A#5 A5 G#5
+        db 16, 15, 14, 13, 12, 13, 14, 15   ; A5 G#5 G5 F#5 F5 F#5 G5 G#5
+        db 16, 15, 14, 13, 12, 17, 16, 15   ; A5 G#5 G5 F#5 F5 A#5 A5 G#5
+        db 16, 15, 14, 13, 12, 13, 14, 15   ; A5 G#5 G5 F#5 F5 F#5 G5 G#5
+        db 16, 15, 14, 13, 14, 13, 12, 11   ; A5 G#5 G5 F#5 G5 F#5 F5 E5
+        db 12, 13, 14, 15, 16, 17, 16, 15   ; F5 F#5 G5 G#5 A5 A#5 A5 G#5
+        db 16, 15, 14, 13, 14, 13, 12, 11   ; A5 G#5 G5 F#5 G5 F#5 F5 E5
+        db 12, 13, 14, 15, 16, 18, 19, 21   ; F5 F#5 G5 G#5 A5 B5 C6 D6
+        db $FF
+bg_bass:         ; A3/E3 under the E theme, D3/A3 under the A theme
+        db 16, 11, 16, 11, 16, 11, 16, 11
+        db 16, 11, 16, 11, 16, 11, 16, 11
+        db 16, 11, 16, 11, 16, 11, 16, 11
+        db 9, 16, 9, 16, 9, 16, 9, 16
+        db 9, 16, 9, 16, 9, 16, 9, 16
+        assert $ - bg_bass == (bg_bass - bg_melody - 1) / 4
 
 ; Level complete: a bright C major fanfare, C - F - G - C (~2.4 s)
 jingle_melody:
@@ -1977,7 +2116,8 @@ init_scroller:
         ld (scroll_line), a
         ld (scroll_phase), a
         ld (scroll_t), a
-        jr update_scroller.draw         ; so the first blit shows something sane
+        call update_scroller.draw       ; both halves, so the first blits show
+        jr update_scroller.draw         ; something sane
 .row:   push af
         call vdp_set_write
         pop af
@@ -1987,19 +2127,29 @@ init_scroller:
         djnz .cell
         ret
 
-; Credits pattern lines -> VRAM (in vblank: OTIR is too fast for active display)
+; The credits half drawn last -> VRAM (in vblank: OTIR is too fast for active
+; display). Drawing and copying half the columns per frame keeps the title loop
+; (with its many drops) inside one frame.
 scroll_blit:
         ld hl, PAT_TABLE + $1000 + SCROLL_TILE*8
-        call vdp_set_write
-        ld hl, scroll_buf
+        ld de, scroll_buf
+        ld a, (scroll_half)
+        or a
+        jr z, .left
+        ld bc, SCROLL_HALF*16
+        add hl, bc
+        ex de, hl
+        add hl, bc
+        ex de, hl
+.left:  call vdp_set_write
+        ex de, hl
         ld c, VDP_DATA
-        ld b, 0
-        otir                    ; 256 bytes
-        ld b, SCROLL_COLS*16 - 256
+        ld b, SCROLL_HALF*16
         otir
         ret
-        assert SCROLL_COLS*16 > 256 && SCROLL_COLS*16 < 512
+        assert SCROLL_HALF*16 < 256 && SCROLL_COLS == 2*SCROLL_HALF
 
+; Next frame of the credits: one half of the columns, alternating
 update_scroller:
         ld hl, scroll_t
         inc (hl)
@@ -2039,6 +2189,17 @@ update_scroller:
         pop ix
         ld de, scroll_buf
         ld c, 0                 ; C = column x 2
+        ld a, 2*SCROLL_HALF
+        ld hl, scroll_half
+        inc (hl)
+        bit 0, (hl)
+        jr z, .half             ; left half
+        ld bc, SCROLL_HALF      ; right half: skip the left half's text + buffer
+        add ix, bc
+        ld de, scroll_buf + SCROLL_HALF*16
+        ld c, 2*SCROLL_HALF
+        ld a, 2*SCROLL_COLS
+.half:  ld (scroll_end), a
 .col:   push bc
         ; k = how far this column has moved: (t - 2*column) / 2, 0..16-SCROLL_REST
         ld a, (scroll_t)
@@ -2084,9 +2245,13 @@ update_scroller:
         pop bc
         inc c
         inc c
-        ld a, c
-        cp 2*SCROLL_COLS
+        ld a, (scroll_end)
+        cp c
         jr nz, .col
+        ld hl, scroll_half      ; keep it 0/1 for scroll_blit
+        ld a, (hl)
+        and 1
+        ld (hl), a
         ret
 
 ; One column's 16 lines at DE (DE advances by 16): A blank lines (A = 1..16, never
@@ -2172,7 +2337,7 @@ scroll_text2:
         include "font.asm"      ; common/font.asm: credits + "BONUS 1000"
 
 ;==============================================================================
-; Pad the ROM to a multiple of 8K
+; Pad the ROM to the next 8K step (8K, 16K, 24K or 32K)
 ;==============================================================================
 rom_end:
 ROM_SIZE        equ rom_end - CART_START
